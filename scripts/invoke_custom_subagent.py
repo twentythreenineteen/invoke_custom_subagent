@@ -19,7 +19,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 IDLE_STATES: Tuple[str, ...] = ("CASCADE_RUN_STATUS_IDLE", "RUN_STATE_IDLE")
 DEFAULT_TRAJECTORY_SOURCE = "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"
+SUBAGENT_TRAJECTORY_SOURCE = "CORTEX_TRAJECTORY_SOURCE_SUBAGENT"
 DEFAULT_TRAJECTORY_TYPE = "CORTEX_TRAJECTORY_TYPE_CASCADE"
+DEFAULT_SUBAGENT_TYPE = "custom-subagent"
+PARENT_MESSAGE_TITLE = "Message from Parent Agent"
 
 
 def ls_rpc(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -147,11 +150,39 @@ def extract_response_models(gen_meta: Dict[str, Any]) -> List[str]:
     return sorted(found)
 
 
+def parse_tool_source_metadata() -> Optional[Dict[str, Any]]:
+    """Extract clean ToolSourceMetadata from ANTIGRAVITY_SOURCE_METADATA if present."""
+    raw = os.environ.get("ANTIGRAVITY_SOURCE_METADATA", "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("tool"), dict):
+        return {"tool": parsed["tool"]}
+    return None
+
+
+def extract_latest_send_message(rows: List[Dict[str, Any]]) -> Tuple[str, Optional[str]]:
+    """Return (message, model) from the most recent send_message tool call in transcript rows."""
+    for row in reversed(rows):
+        for tc in reversed(row.get("tool_calls") or []):
+            if tc.get("name") == "send_message":
+                msg = str((tc.get("args") or {}).get("Message") or "").strip()
+                if msg:
+                    return msg, row.get("model")
+    return "", None
+
+
 def extract_latest_response(
     traj: Dict[str, Any],
     rows: List[Dict[str, Any]],
 ) -> Tuple[str, Optional[str]]:
-    """Return (content, transcript_model) from transcript rows or trajectory steps."""
+    """Return (content, transcript_model), preferring send_message reply when present."""
+    sent_msg, sent_model = extract_latest_send_message(rows)
+    if sent_msg:
+        return sent_msg.lstrip("\ufeff"), sent_model
     for row in reversed(rows):
         if row.get("type") == "PLANNER_RESPONSE" and row.get("content"):
             return str(row["content"]).lstrip("\ufeff"), row.get("model")
@@ -168,15 +199,25 @@ def spawn_subagent(
     prompt_text: Optional[str],
     parent_id: Optional[str] = None,
     detached: bool = False,
+    type_name: str = DEFAULT_SUBAGENT_TYPE,
+    role: Optional[str] = None,
     tags: Optional[List[str]] = None,
     workspace_uris: Optional[List[str]] = None,
     no_send: bool = False,
     rpc_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]] = ls_rpc,
 ) -> Dict[str, Any]:
-    """Spawn a nested subagent via StartCascade and optionally send its initial prompt."""
+    """Spawn a nested subagent via StartCascade + SendAgentMessage + empty wakeup."""
     model_id, label = resolve_model(model_spec, rpc_fn=rpc_fn)
+    resolved_role = (role or label).strip()
+
+    resolved_parent: Optional[str] = None
+    if not detached:
+        pid = (parent_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
+        if pid:
+            resolved_parent = pid
+
     start_payload: Dict[str, Any] = {
-        "source": DEFAULT_TRAJECTORY_SOURCE,
+        "source": SUBAGENT_TRAJECTORY_SOURCE if resolved_parent else DEFAULT_TRAJECTORY_SOURCE,
         "trajectoryType": DEFAULT_TRAJECTORY_TYPE,
         "requestedModel": model_id,
     }
@@ -184,13 +225,9 @@ def spawn_subagent(
         start_payload["tags"] = tags
     if workspace_uris:
         start_payload["workspaceUris"] = workspace_uris
-
-    resolved_parent: Optional[str] = None
-    if not detached:
-        pid = (parent_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
-        if pid:
-            start_payload["parentConversationId"] = pid
-            resolved_parent = pid
+    if resolved_parent:
+        start_payload["parentConversationId"] = resolved_parent
+        start_payload["subagentDescriptor"] = {"typeName": type_name, "role": resolved_role}
 
     res = rpc_fn("StartCascade", start_payload)
     conv_id = res.get("cascadeId") or (res.get("conversation") or {}).get("id")
@@ -201,14 +238,36 @@ def spawn_subagent(
     if not no_send:
         if not prompt_text:
             raise ValueError("prompt_text is required unless no_send=True")
-        rpc_fn(
-            "SendUserCascadeMessage",
-            {
-                "cascadeId": conv_id,
-                "items": [{"text": prompt_text}],
-                "cascadeConfig": {"plannerConfig": {"planModel": model_id}},
-            },
-        )
+        if resolved_parent:
+            msg_payload: Dict[str, Any] = {
+                "recipient": conv_id,
+                "senderId": resolved_parent,
+                "content": prompt_text,
+                "displayTitle": PARENT_MESSAGE_TITLE,
+            }
+            src_meta = parse_tool_source_metadata()
+            if src_meta:
+                msg_payload["sourceMetadata"] = src_meta
+            rpc_fn("SendAgentMessage", msg_payload)
+            # Initialize executor CascadeConfig and drain queued parent message with zero USER_INPUT steps
+            rpc_fn(
+                "SendUserCascadeMessage",
+                {
+                    "cascadeId": conv_id,
+                    "items": [],
+                    "messageOrigin": "AGENT_MESSAGE_ORIGIN_SUBAGENT",
+                    "cascadeConfig": {"plannerConfig": {"planModel": model_id}},
+                },
+            )
+        else:
+            rpc_fn(
+                "SendUserCascadeMessage",
+                {
+                    "cascadeId": conv_id,
+                    "items": [{"text": prompt_text}],
+                    "cascadeConfig": {"plannerConfig": {"planModel": model_id}},
+                },
+            )
         sent = True
 
     nesting_depth: Optional[int] = None
@@ -226,6 +285,8 @@ def spawn_subagent(
         "conversationLink": f"conversation://{conv_id}",
         "parentConversationId": resolved_parent,
         "nestingDepth": nesting_depth,
+        "typeName": type_name if resolved_parent else None,
+        "role": resolved_role if resolved_parent else None,
         "resolvedLabel": label,
         "requestedModel": model_id,
         "promptSent": sent,
@@ -317,16 +378,41 @@ def send_followup(
     conv_id: str,
     prompt_text: str,
     model_spec: Optional[str] = None,
+    parent_id: Optional[str] = None,
     rpc_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]] = ls_rpc,
 ) -> Dict[str, Any]:
-    """Send a follow-up prompt to an existing subagent cascade."""
-    payload: Dict[str, Any] = {"cascadeId": conv_id, "items": [{"text": prompt_text}]}
+    """Send a follow-up parent message to an existing subagent cascade."""
+    sender = (parent_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
     resolved_model: Optional[str] = None
     if model_spec:
-        model_id, _ = resolve_model(model_spec, rpc_fn=rpc_fn)
-        payload["cascadeConfig"] = {"plannerConfig": {"planModel": model_id}}
-        resolved_model = model_id
-    rpc_fn("SendUserCascadeMessage", payload)
+        resolved_model, _ = resolve_model(model_spec, rpc_fn=rpc_fn)
+
+    if sender:
+        msg_payload: Dict[str, Any] = {
+            "recipient": conv_id,
+            "senderId": sender,
+            "content": prompt_text,
+            "displayTitle": PARENT_MESSAGE_TITLE,
+        }
+        src_meta = parse_tool_source_metadata()
+        if src_meta:
+            msg_payload["sourceMetadata"] = src_meta
+        rpc_fn("SendAgentMessage", msg_payload)
+        if resolved_model:
+            rpc_fn(
+                "SendUserCascadeMessage",
+                {
+                    "cascadeId": conv_id,
+                    "items": [],
+                    "messageOrigin": "AGENT_MESSAGE_ORIGIN_SUBAGENT",
+                    "cascadeConfig": {"plannerConfig": {"planModel": resolved_model}},
+                },
+            )
+    else:
+        payload: Dict[str, Any] = {"cascadeId": conv_id, "items": [{"text": prompt_text}]}
+        if resolved_model:
+            payload["cascadeConfig"] = {"plannerConfig": {"planModel": resolved_model}}
+        rpc_fn("SendUserCascadeMessage", payload)
     return {"ok": True, "conversationId": conv_id, "requestedModel": resolved_model}
 
 
@@ -371,7 +457,7 @@ class InvokeCustomSubagentTests(unittest.TestCase):
                 return self._fake_models_rpc(method, payload)
             if method == "StartCascade":
                 return {"cascadeId": "sub-1"}
-            if method == "SendUserCascadeMessage":
+            if method in ("SendAgentMessage", "SendUserCascadeMessage"):
                 return {}
             if method == "GetConversationMetadata":
                 return {"metadata": {"parentConversationId": "parent-9", "nestingDepth": 1}}
@@ -394,17 +480,37 @@ class InvokeCustomSubagentTests(unittest.TestCase):
             "claude-sonnet-5-5-medium",
             "hello",
             parent_id="parent-9",
+            type_name="reviewer",
+            role="Sonnet Reviewer",
             tags=["custom"],
             rpc_fn=fake_rpc,
         )
         self.assertEqual(spawned["conversationId"], "sub-1")
         self.assertEqual(spawned["requestedModel"], "MODEL_PLACEHOLDER_M404")
         self.assertEqual(spawned["nestingDepth"], 1)
-        start_body = dict(calls)["StartCascade"]
+        self.assertEqual(spawned["typeName"], "reviewer")
+        self.assertEqual(spawned["role"], "Sonnet Reviewer")
+        self.assertEqual(
+            [m for m, _ in calls[:5]],
+            [
+                "GetCascadeModelConfigData",
+                "StartCascade",
+                "SendAgentMessage",
+                "SendUserCascadeMessage",
+                "GetConversationMetadata",
+            ],
+        )
+        start_body = calls[1][1]
         self.assertEqual(start_body["parentConversationId"], "parent-9")
-        self.assertEqual(start_body["source"], DEFAULT_TRAJECTORY_SOURCE)
+        self.assertEqual(start_body["source"], SUBAGENT_TRAJECTORY_SOURCE)
         self.assertEqual(start_body["trajectoryType"], DEFAULT_TRAJECTORY_TYPE)
+        self.assertEqual(start_body["subagentDescriptor"], {"typeName": "reviewer", "role": "Sonnet Reviewer"})
         self.assertEqual(start_body["tags"], ["custom"])
+        self.assertEqual(calls[2][1]["recipient"], "sub-1")
+        self.assertEqual(calls[2][1]["senderId"], "parent-9")
+        self.assertEqual(calls[2][1]["displayTitle"], PARENT_MESSAGE_TITLE)
+        self.assertEqual(calls[3][1]["items"], [])
+        self.assertEqual(calls[3][1]["messageOrigin"], "AGENT_MESSAGE_ORIGIN_SUBAGENT")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -418,7 +524,18 @@ class InvokeCustomSubagentTests(unittest.TestCase):
             self.assertEqual(col["content"], "done")
             self.assertEqual(out_file.read_text(encoding="utf-8").strip(), "done")
 
-        self.assertTrue(send_followup("sub-1", "next", model_spec="claude-opus-5-5-high", rpc_fn=fake_rpc)["ok"])
+            # send_message tool call payload takes priority over wrap-up text
+            logs = root / "brain" / "sub-1" / ".system_generated" / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "model": "claude-sonnet-5-5-medium", "tool_calls": [{"name": "send_message", "args": {"Message": "real reply"}}]},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "claude-sonnet-5-5-medium", "content": "Sent reply to parent."},
+            ]
+            (logs / "transcript_full.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            col2 = collect_response("sub-1", rpc_fn=fake_rpc, app_data_dir=root)
+            self.assertEqual(col2["content"], "real reply")
+
+        self.assertTrue(send_followup("sub-1", "next", model_spec="claude-opus-5-5-high", parent_id="parent-9", rpc_fn=fake_rpc)["ok"])
         self.assertTrue(stop_subagent("sub-1", notify_parent=True, rpc_fn=fake_rpc)["cancelled"])
 
 
@@ -443,6 +560,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("--prompt", default=None, help="Prompt text, or '-' for stdin")
     p_spawn.add_argument("--prompt-file", default=None, help="Read prompt from file")
     p_spawn.add_argument("--parent-id", default=None, help="Parent conversation ID (defaults to ANTIGRAVITY_CONVERSATION_ID)")
+    p_spawn.add_argument("--type-name", default=DEFAULT_SUBAGENT_TYPE, help="Subagent typeName shown in manage_subagents")
+    p_spawn.add_argument("--role", default=None, help="Subagent role label (defaults to resolved model label)")
     p_spawn.add_argument("--detached", action="store_true", help="Omit parentConversationId")
     p_spawn.add_argument("--tags", default="", help="Comma-separated tags")
     p_spawn.add_argument("--workspace-uri", action="append", default=[], help="Workspace URI (repeatable)")
@@ -463,6 +582,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--prompt", default=None, help="Prompt text, or '-' for stdin")
     p_send.add_argument("--prompt-file", default=None, help="Read prompt from file")
     p_send.add_argument("--model", default=None, help="Optional model override")
+    p_send.add_argument("--parent-id", default=None, help="Sender conversation ID (defaults to ANTIGRAVITY_CONVERSATION_ID)")
 
     p_stop = sub.add_parser("stop", help="Cancel a running subagent invocation")
     p_stop.add_argument("--id", required=True, help="Subagent conversation ID")
@@ -486,6 +606,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             prompt_text,
             parent_id=args.parent_id,
             detached=args.detached,
+            type_name=args.type_name,
+            role=args.role,
             tags=tags,
             workspace_uris=args.workspace_uri or None,
             no_send=args.no_send,
@@ -500,7 +622,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(out, indent=2))
         return 0
     if args.command == "send":
-        out = send_followup(args.id, read_prompt(args.prompt, args.prompt_file), model_spec=args.model)
+        out = send_followup(args.id, read_prompt(args.prompt, args.prompt_file), model_spec=args.model, parent_id=args.parent_id)
         print(json.dumps(out, indent=2))
         return 0
     if args.command == "stop":

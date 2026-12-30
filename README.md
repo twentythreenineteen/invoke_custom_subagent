@@ -24,15 +24,14 @@ python scripts/invoke_custom_subagent.py models --filter claude
 # 2. Spawn a nested subagent (enum ID, exact label, or slug)
 python scripts/invoke_custom_subagent.py spawn \
   --model "claude-sonnet-5-5-medium" \
-  --prompt "Review README.md for broken links and reply concisely."
+  --type-name "doc-reviewer" \
+  --role "Docs Reviewer" \
+  --prompt "Review README.md for broken links and reply concisely via send_message."
 
-# 3. Check status / nesting metadata / verified responseModel
+# 3. Native manage_subagents(Action="list") and built-in send_message now work directly;
+# optional CLI helpers:
 python scripts/invoke_custom_subagent.py status --id <conversationId>
-
-# 4. Wait and collect the final response
 python scripts/invoke_custom_subagent.py collect --id <conversationId> --wait --timeout 120 --out reply.md
-
-# 5. Send a follow-up or cancel
 python scripts/invoke_custom_subagent.py send --id <conversationId> --prompt "Summarize in 2 bullets."
 python scripts/invoke_custom_subagent.py stop --id <conversationId> --notify-parent
 
@@ -43,7 +42,7 @@ python scripts/invoke_custom_subagent.py --self-test
 ## Notes
 
 - Inside Antigravity agent shells, `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are used to reach `LanguageServerService`, and `ANTIGRAVITY_CONVERSATION_ID` is used automatically as `parentConversationId` (`--parent-id` overrides, `--detached` omits).
-- Attached children (`nestingDepth: 1`) emit a native host idle wakeup back to the parent conversation and open via `conversation://<id>`.
+- Attached spawns use `StartCascade` (`subagentDescriptor`) → `SendAgentMessage` (`"Message from Parent Agent"`) → empty `SendUserCascadeMessage` wakeup (zero `USER_INPUT` steps), so children appear with role/type in `manage_subagents`, reply natively via `send_message`, and wake on built-in `send_message` follow-ups while keeping their requested model.
 
 ## License
 

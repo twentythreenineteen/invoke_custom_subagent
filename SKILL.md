@@ -21,18 +21,13 @@ Requires Python 3.8+ (stdlib only) inside an Antigravity shell with `ANTIGRAVITY
 # 1. List live models and placeholder enum IDs
 python scripts/invoke_custom_subagent.py models --filter claude
 
-# 2. Spawn a nested subagent (accepts enum ID, exact label, or slug)
-python scripts/invoke_custom_subagent.py spawn \
-  --model "claude-sonnet-5-5-medium" \
-  --prompt "Review README.md for broken links and reply concisely."
+# 2. Spawn a nested subagent (enum ID, exact label, or slug; single-line works in bash & pwsh)
+python scripts/invoke_custom_subagent.py spawn --model "claude-sonnet-5-5-medium" --type-name "doc-reviewer" --role "Docs Reviewer" --prompt "Review README.md for broken links and reply via send_message."
 
-# 3. Link [Open Nested Subagent](conversation://<id>) immediately, then check status
+# 3. Link [Open Nested Subagent](conversation://<id>) immediately.
+# CLI helpers for optional programmatic inspection/control:
 python scripts/invoke_custom_subagent.py status --id <conversationId>
-
-# 4. Wait/collect final response and verify server-side responseModel
 python scripts/invoke_custom_subagent.py collect --id <conversationId> --wait --timeout 120 --out reply.md
-
-# 5. Send a follow-up message or cancel
 python scripts/invoke_custom_subagent.py send --id <conversationId> --prompt "Summarize in 2 bullets."
 python scripts/invoke_custom_subagent.py stop --id <conversationId> --notify-parent
 
@@ -42,9 +37,12 @@ python scripts/invoke_custom_subagent.py --self-test
 
 ## Notes
 
-- **Accepted `--model` formats:** exact enum ID (`MODEL_PLACEHOLDER_M404`), exact label (`"Claude Sonnet 5.5 (Medium)"`), or slug (`claude-sonnet-5-5-medium`, `gemini-neon-xhigh`, `orchestrator-neon`).
-- **Required `StartCascade` fields (handled automatically):** `source: "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"`, `trajectoryType: "CORTEX_TRAJECTORY_TYPE_CASCADE"`, and `requestedModel`. `SendUserCascadeMessage` sets `cascadeConfig.plannerConfig.planModel` to the same ID.
-- **Native wakeup:** Attached children (`parentConversationId` set) emit a host wakeup message back to the parent conversation when they go idle.
+- **Accepted `--model` formats:** live enum ID (e.g. `MODEL_PLACEHOLDER_M404` from `models`), exact label (`"Claude Sonnet 5.5 (Medium)"`), or slug (`claude-sonnet-5-5-medium`, `gemini-neon-xhigh`, `orchestrator-neon`).
+- **3-RPC native subagent bootstrap (handled automatically):**
+  1. `StartCascade` with `source: "CORTEX_TRAJECTORY_SOURCE_SUBAGENT"`, `trajectoryType: "CORTEX_TRAJECTORY_TYPE_CASCADE"`, `requestedModel`, `parentConversationId`, and `subagentDescriptor` (`typeName`/`role`).
+  2. `SendAgentMessage` delivering the initial prompt as `"Message from Parent Agent"` (`eventType: "agent_message"`, `senderId: <parentId>`).
+  3. Empty `SendUserCascadeMessage` (`items: []`, `messageOrigin: "AGENT_MESSAGE_ORIGIN_SUBAGENT"`, `cascadeConfig.plannerConfig.planModel`) to initialize the executor and drain the queued parent message with zero `USER_INPUT` steps.
+- **Native tools work after spawn:** Attached children appear with their `role`/`type` in `manage_subagents(Action="list")`, reply natively via `send_message`, and wake automatically on built-in `send_message` follow-ups while keeping their spawned model.
 - **Prompt files:** Use `--prompt-file <path>` (or `--prompt -` for stdin) for multi-line prompts to avoid shell quoting issues.
 
 ## Anti-Patterns
